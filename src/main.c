@@ -50,9 +50,11 @@ int main() {
 	printf("Waiting for a client to connect...\n");
 	client_addr_len = sizeof(client_addr);
 	
-	accept(server_fd, (struct sockaddr *) &client_addr, &client_addr_len);
+	int new_socket = accept(server_fd, (struct sockaddr *) &client_addr, (socklen_t *)&client_addr_len);
 	printf("Client connected\n");
-	
+
+	send(new_socket, "HTTP/1.1 200 OK\r\n\r\n", 19, 0);
+
 	close(server_fd);
 
 	return 0;
