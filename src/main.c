@@ -81,14 +81,14 @@ int main() {
 			}
 		}
 		route_buffer[route_idx] = '\0';
-		if (strcmp(route_buffer, "/abcdefg") == 0) {
+		if (strcmp(route_buffer, "/") != 0) {
 			send(new_socketfd, "HTTP/1.1 404 Not Found\r\n\r\n", 26, 0);
+			close(server_fd);
+			return 0;
 		}
 	}
 
 	send(new_socketfd, "HTTP/1.1 200 OK\r\n\r\n", 19, 0);
-
 	close(server_fd);
-
 	return 0;
 }
