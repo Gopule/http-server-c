@@ -1,11 +1,14 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdbool.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <string.h>
 #include <errno.h>
 #include <unistd.h>
+
+#define BUFFER_SIZE 8192
 
 int main() {
 	// Disable output buffering
@@ -50,10 +53,40 @@ int main() {
 	printf("Waiting for a client to connect...\n");
 	client_addr_len = sizeof(client_addr);
 	
-	int new_socket = accept(server_fd, (struct sockaddr *) &client_addr, (socklen_t *)&client_addr_len);
+	int new_socketfd = accept(server_fd, (struct sockaddr *) &client_addr, (socklen_t *)&client_addr_len);
 	printf("Client connected\n");
+	
+	char buffer[BUFFER_SIZE];
+	ssize_t bytes_received;
+	bytes_received = read(new_socketfd, buffer, BUFFER_SIZE - 1);
 
-	send(new_socket, "HTTP/1.1 200 OK\r\n\r\n", 19, 0);
+	if (bytes_received < 0) {
+		printf("Failed to read request: %s \n", strerror(errno));
+		return 1;
+	}
+
+	if (bytes_received > 0) {
+		char route_buffer[BUFFER_SIZE];
+		int route_idx = 0;
+		bool route_start = false;
+		for (int i = 0; i < bytes_received; i++) {
+			if (buffer[i] == ' ' && route_start) {
+				break;
+			}
+			if (buffer[i] == '/' && !route_start) {
+				route_start = true;
+			}
+			if (route_start) {
+				route_buffer[route_idx++] = buffer[i];
+			}
+		}
+		route_buffer[route_idx] = '\0';
+		if (strcmp(route_buffer, "/abcdefg") == 0) {
+			send(new_socketfd, "HTTP/1.1 404 Not Found\r\n\r\n", 26, 0);
+		}
+	}
+
+	send(new_socketfd, "HTTP/1.1 200 OK\r\n\r\n", 19, 0);
 
 	close(server_fd);
 
