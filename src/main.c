@@ -56,9 +56,9 @@ int main() {
 	int new_socketfd = accept(server_fd, (struct sockaddr *) &client_addr, (socklen_t *)&client_addr_len);
 	printf("Client connected\n");
 	
-	char buffer[BUFFER_SIZE];
-	ssize_t bytes_received;
-	bytes_received = read(new_socketfd, buffer, BUFFER_SIZE - 1);
+	char read_buffer[BUFFER_SIZE];
+	char* write_buffer = "HTTP/1.1 200 OK\r\n\r\n";
+	ssize_t bytes_received = read(new_socketfd, read_buffer, BUFFER_SIZE - 1);
 
 	if (bytes_received < 0) {
 		printf("Failed to read request: %s \n", strerror(errno));
@@ -70,25 +70,23 @@ int main() {
 		int route_idx = 0;
 		bool route_start = false;
 		for (int i = 0; i < bytes_received; i++) {
-			if (buffer[i] == ' ' && route_start) {
+			if (read_buffer[i] == ' ' && route_start) {
 				break;
 			}
-			if (buffer[i] == '/' && !route_start) {
+			if (read_buffer[i] == '/' && !route_start) {
 				route_start = true;
 			}
 			if (route_start) {
-				route_buffer[route_idx++] = buffer[i];
+				route_buffer[route_idx++] = read_buffer[i];
 			}
 		}
 		route_buffer[route_idx] = '\0';
 		if (strcmp(route_buffer, "/") != 0) {
-			send(new_socketfd, "HTTP/1.1 404 Not Found\r\n\r\n", 26, 0);
-			close(server_fd);
-			return 0;
+			write_buffer = "HTTP/1.1 404 Not Found\r\n\r\n";
 		}
 	}
 
-	send(new_socketfd, "HTTP/1.1 200 OK\r\n\r\n", 19, 0);
+	send(new_socketfd, write_buffer, strlen(write_buffer), 0);
 	close(server_fd);
 	return 0;
 }
