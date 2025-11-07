@@ -12,6 +12,9 @@
 #define PORT 4221
 #define CONNECTION_BACKLOG 5
 #define ECHO_PATH_PREFIX "/echo"
+#define ECHO_PREFIX_LEN 5
+#define USER_AGENT_PATH_PREFIX "/user-agent"
+#define USER_AGENT_PREFIX_LEN 11
 
 // Extract path from HTTP request line
 static int extract_path(const char *request, size_t request_len, char *path_buffer, size_t path_buffer_size)
@@ -38,26 +41,51 @@ static int extract_path(const char *request, size_t request_len, char *path_buff
 	return (int)path_idx;
 }
 
-// Handle /echo/<text> endpoint
-// Returns allocated response buffer, or NULL on error
-static char *handle_echo_endpoint(const char *path)
+static char *extract_header_field(const char *request, const char *field_name)
 {
-	const size_t echo_path_prefix_len = 5;
-	const size_t path_len = strlen(path);
-	if (path_len < echo_path_prefix_len + 1)
+	const size_t field_name_len = strlen(field_name);
+	const char *header_start = strstr(request, field_name);
+	if (!header_start)
+	{
+		return NULL;
+	}
+	header_start += field_name_len;
+
+	while (*header_start == ' ' || *header_start == ':')
+	{
+		header_start++;
+	}
+
+	const char *header_end = strstr(header_start, "\r\n");
+	if (!header_end)
 	{
 		return NULL;
 	}
 
-	if (strncmp(path, ECHO_PATH_PREFIX, echo_path_prefix_len) != 0)
+	size_t header_value_len = header_end - header_start;
+	char *header_value = (char *)malloc(header_value_len + 1);
+	if (!header_value)
 	{
 		return NULL;
 	}
+	strncpy(header_value, header_start, header_value_len);
+	header_value[header_value_len] = '\0';
 
-	// Extract text after "/echo/"
-	const char *echo_text = path + echo_path_prefix_len + 1;
-	const size_t echo_text_len = path_len - echo_path_prefix_len - 1;
+	return header_value;
+}
 
+static bool check_match_endpoint(const char *path, const char *prefix, size_t path_len, size_t prefix_len)
+{
+	if (prefix_len > path_len)
+	{
+		return false;
+	}
+
+	return strncmp(path, prefix, prefix_len) == 0;
+}
+
+static char *generate_response_with_body(const char *body, size_t body_len)
+{
 	char *response = (char *)malloc(BUFFER_SIZE);
 	if (!response)
 	{
@@ -70,7 +98,7 @@ static char *handle_echo_endpoint(const char *path)
 		"Content-Length: %zu\r\n"
 		"\r\n"
 		"%s",
-		echo_text_len, echo_text);
+		body_len, body);
 
 	if (content_length < 0 || (size_t)content_length >= BUFFER_SIZE)
 	{
@@ -80,6 +108,59 @@ static char *handle_echo_endpoint(const char *path)
 
 	return response;
 }
+
+// /echo/<text> endpoint
+// Returns allocated response buffer, or NULL on error
+static char *echo_endpoint(const char *path, const size_t path_len)
+{
+	if (!check_match_endpoint(path, ECHO_PATH_PREFIX, path_len, (size_t)ECHO_PREFIX_LEN))
+	{
+		return NULL;
+	}
+
+	// Extract text after "/echo/"
+	const char *echo_text = path + ECHO_PREFIX_LEN + 1;
+	const size_t echo_text_len = path_len - ECHO_PREFIX_LEN - 1;
+
+	return generate_response_with_body(echo_text, echo_text_len);
+}
+
+// /user-agent endpoint
+// User-Agent: <user-agent> header
+// Returns allocated response buffer, or NULL on error
+static char *user_agent_endpoint(const char *request, const char *path, const size_t path_len)
+{
+	if (!check_match_endpoint(path, USER_AGENT_PATH_PREFIX, path_len, (size_t)USER_AGENT_PREFIX_LEN))
+	{
+		return NULL;
+	}
+
+	const char *user_agent = extract_header_field(request, "User-Agent");
+	if (!user_agent)
+	{
+		return NULL;
+	}
+
+	return generate_response_with_body(user_agent, strlen(user_agent));
+}
+
+static char *handle_endpoint(const char *request, const char *path) 
+{
+	char *response = NULL;
+	const size_t path_len = strlen(path);
+	response = echo_endpoint(path, path_len);
+	if (response)
+	{
+		return response;
+	}
+	response = user_agent_endpoint(request, path, path_len);
+	if (response)
+	{
+		return response;
+	}
+	return response;
+}
+
 
 // Handle routing based on request path
 // Returns allocated response buffer (caller must free), or NULL on error
@@ -105,8 +186,8 @@ static char *handle_request(const char *request, size_t request_len)
 		return response;
 	}
 
-	// Handle echo endpoint
-	char *response = handle_echo_endpoint(path_buffer);
+	// Handle endpoint
+	char *response = handle_endpoint(request, path_buffer);
 	if (response)
 	{
 		return response;
