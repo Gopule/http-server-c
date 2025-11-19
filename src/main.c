@@ -8,9 +8,11 @@
 #include <errno.h>
 #include <unistd.h>
 
-#define BUFFER_SIZE 8192
+#define BUFFER_SIZE 1024
 #define PORT 4221
 #define CONNECTION_BACKLOG 5
+#define MAX_CLIENTS 100
+
 #define ECHO_PATH_PREFIX "/echo"
 #define ECHO_PREFIX_LEN 5
 #define USER_AGENT_PATH_PREFIX "/user-agent"
@@ -19,10 +21,10 @@
 // Extract path from HTTP request line
 static int extract_path(const char *request, size_t request_len, char *path_buffer, size_t path_buffer_size)
 {
-	size_t path_idx = 0;
+	int path_idx = 0;
 	bool path_start = false;
 
-	for (size_t i = 0; i < request_len && path_idx < path_buffer_size - 1; i++)
+	for (int i = 0; i < request_len && path_idx < path_buffer_size - 1; i++)
 	{
 		if (request[i] == ' ' && path_start)
 		{
@@ -38,7 +40,7 @@ static int extract_path(const char *request, size_t request_len, char *path_buff
 		}
 	}
 	path_buffer[path_idx] = '\0';
-	return (int)path_idx;
+	return path_idx;
 }
 
 static char *extract_header_field(const char *request, const char *field_name)
@@ -93,12 +95,12 @@ static char *generate_response_with_body(const char *body, size_t body_len)
 	}
 
 	const int content_length = snprintf(response, BUFFER_SIZE,
-		"HTTP/1.1 200 OK\r\n"
-		"Content-Type: text/plain\r\n"
-		"Content-Length: %zu\r\n"
-		"\r\n"
-		"%s",
-		body_len, body);
+																			"HTTP/1.1 200 OK\r\n"
+																			"Content-Type: text/plain\r\n"
+																			"Content-Length: %zu\r\n"
+																			"\r\n"
+																			"%s",
+																			body_len, body);
 
 	if (content_length < 0 || (size_t)content_length >= BUFFER_SIZE)
 	{
@@ -144,23 +146,20 @@ static char *user_agent_endpoint(const char *request, const char *path, const si
 	return generate_response_with_body(user_agent, strlen(user_agent));
 }
 
-static char *handle_endpoint(const char *request, const char *path) 
+static char *handle_endpoint(const char *request, const char *path)
 {
 	char *response = NULL;
 	const size_t path_len = strlen(path);
-	response = echo_endpoint(path, path_len);
-	if (response)
+	if ((response = echo_endpoint(path, path_len)))
 	{
 		return response;
 	}
-	response = user_agent_endpoint(request, path, path_len);
-	if (response)
+	if ((response = user_agent_endpoint(request, path, path_len)))
 	{
 		return response;
 	}
 	return response;
 }
-
 
 // Handle routing based on request path
 // Returns allocated response buffer (caller must free), or NULL on error
@@ -224,9 +223,9 @@ static int create_server_socket(void)
 	}
 
 	struct sockaddr_in serv_addr = {
-		.sin_family = AF_INET,
-		.sin_port = htons(PORT),
-		.sin_addr = {htonl(INADDR_ANY)},
+			.sin_family = AF_INET,
+			.sin_port = htons(PORT),
+			.sin_addr = {htonl(INADDR_ANY)},
 	};
 
 	if (bind(server_fd, (struct sockaddr *)&serv_addr, sizeof(serv_addr)) != 0)
@@ -246,43 +245,109 @@ static int create_server_socket(void)
 	return server_fd;
 }
 
-// Process a single client connection
+// Process concurrent connections from multiple clients
 // Returns 0 on success, -1 on error
-static int process_client(int client_fd)
+static int process_clients(int server_fd)
 {
+	printf("Waiting for client connections...\n");
+
+	struct sockaddr_in client_addr;
+	socklen_t client_addr_len = sizeof(client_addr);
+
+	fd_set readfds;
+	int client_sockets[MAX_CLIENTS] = {0}, i, sd, max_sd, activity;
 	char read_buffer[BUFFER_SIZE];
-	const ssize_t bytes_received = read(client_fd, read_buffer, sizeof(read_buffer) - 1);
 
-	if (bytes_received < 0)
+	while (true)
 	{
-		fprintf(stderr, "Failed to read request: %s\n", strerror(errno));
-		return -1;
-	}
+		FD_ZERO(&readfds);
+		FD_SET(server_fd, &readfds);
+		max_sd = server_fd;
 
-	if (bytes_received == 0)
-	{
-		return 0;
-	}
+		// add client sockets to set
+		for (i = 0; i < MAX_CLIENTS; i++)
+		{
+			sd = client_sockets[i];
+			if (sd > 0)
+			{
+				FD_SET(sd, &readfds);
+			}
+			if (sd > max_sd)
+			{
+				max_sd = sd;
+			}
+		}
 
-	read_buffer[bytes_received] = '\0';
+		// wait for an activity on one of the sockets
+		activity = select(max_sd + 1, &readfds, NULL, NULL, NULL);
 
-	char *response = handle_request(read_buffer, (size_t)bytes_received);
-	if (!response)
-	{
-		fprintf(stderr, "Failed to generate response\n");
-		return -1;
-	}
+		if (activity < 0 && errno != EINTR)
+		{
+			fprintf(stderr, "Select error: %s\n", strerror(errno));
+		}
 
-	printf("Sending response:\n%s\n", response);
-	const size_t response_len = strlen(response);
-	const ssize_t bytes_sent = send(client_fd, response, response_len, 0);
+		// queue new incoming client connections
+		if (FD_ISSET(server_fd, &readfds))
+		{
+			if ((sd = accept(server_fd, (struct sockaddr *)&client_addr, &client_addr_len)) < 0)
+			{
+				fprintf(stderr, "Accept failed: %s\n", strerror(errno));
+				continue;
+			}
 
-	free(response);
+			printf("Client connected\n");
 
-	if (bytes_sent < 0 || (size_t)bytes_sent != response_len)
-	{
-		fprintf(stderr, "Failed to send response: %s\n", strerror(errno));
-		return -1;
+			for (i = 0; i < MAX_CLIENTS; i++)
+			{
+				if (client_sockets[i] == 0)
+				{
+					// add new client socket to array of sockets
+					client_sockets[i] = sd;
+					break;
+				}
+			}
+		}
+
+		// check and process activity on queued client sockets
+		for (int i = 0; i < MAX_CLIENTS; i++)
+		{
+			sd = client_sockets[i];
+			if (sd > 0 && FD_ISSET(sd, &readfds))
+			{
+				const ssize_t bytes_received = read(sd, read_buffer, sizeof(read_buffer) - 1);
+				if (bytes_received > 0)
+				{
+					read_buffer[bytes_received] = '\0';
+
+					char *response = handle_request(read_buffer, (size_t)bytes_received);
+					if (response)
+					{
+						printf("Sending response:\n%s\n", response);
+						const size_t response_len = strlen(response);
+						const ssize_t bytes_sent = send(sd, response, response_len, 0);
+
+						free(response);
+
+						if (bytes_sent < 0 || (size_t)bytes_sent != response_len)
+						{
+							fprintf(stderr, "Failed to send response: %s\n", strerror(errno));
+						}
+					}
+					else
+					{
+						fprintf(stderr, "Failed to generate response\n");
+					}
+				}
+				else
+				{
+					puts("Failed to read response\n");
+				}
+
+				// close client socket after processing request
+				close(sd);
+				client_sockets[i] = 0;
+			}
+		}
 	}
 
 	return 0;
@@ -302,24 +367,9 @@ int main(void)
 		return 1;
 	}
 
-	printf("Waiting for a client to connect...\n");
+	const int result = process_clients(server_fd);
 
-	struct sockaddr_in client_addr;
-	socklen_t client_addr_len = sizeof(client_addr);
-	int client_fd = accept(server_fd, (struct sockaddr *)&client_addr, &client_addr_len);
-
-	if (client_fd < 0)
-	{
-		fprintf(stderr, "Accept failed: %s\n", strerror(errno));
-		close(server_fd);
-		return 1;
-	}
-
-	printf("Client connected\n");
-
-	const int result = process_client(client_fd);
-
-	close(client_fd);
+	printf("Shutting down server...\n");
 	close(server_fd);
 
 	return (result == 0) ? 0 : 1;
