@@ -17,9 +17,24 @@
 #define ECHO_PREFIX_LEN 5
 #define USER_AGENT_PATH_PREFIX "/user-agent"
 #define USER_AGENT_PREFIX_LEN 11
+#define FILES_PATH_PREFIX "/files"
+#define FILES_PREFIX_LEN 6
+
+typedef struct
+{
+	size_t content_length;
+	char *content_type;
+	char *content;
+} response_body;
+
+typedef struct
+{
+	char *dir_path;
+} program_args;
+
 
 // Extract path from HTTP request line
-static int extract_path(const char *request, size_t request_len, char *path_buffer, size_t path_buffer_size)
+static int extract_path(char *request, size_t request_len, char *path_buffer, size_t path_buffer_size)
 {
 	int path_idx = 0;
 	bool path_start = false;
@@ -43,10 +58,10 @@ static int extract_path(const char *request, size_t request_len, char *path_buff
 	return path_idx;
 }
 
-static char *extract_header_field(const char *request, const char *field_name)
+static char *extract_header_field(char *request, char *field_name)
 {
-	const size_t field_name_len = strlen(field_name);
-	const char *header_start = strstr(request, field_name);
+	size_t field_name_len = strlen(field_name);
+	char *header_start = strstr(request, field_name);
 	if (!header_start)
 	{
 		return NULL;
@@ -58,7 +73,7 @@ static char *extract_header_field(const char *request, const char *field_name)
 		header_start++;
 	}
 
-	const char *header_end = strstr(header_start, "\r\n");
+	char *header_end = strstr(header_start, "\r\n");
 	if (!header_end)
 	{
 		return NULL;
@@ -76,7 +91,7 @@ static char *extract_header_field(const char *request, const char *field_name)
 	return header_value;
 }
 
-static bool check_match_endpoint(const char *path, const char *prefix, size_t path_len, size_t prefix_len)
+static bool check_match_endpoint(char *path, char *prefix, size_t path_len, size_t prefix_len)
 {
 	if (prefix_len > path_len)
 	{
@@ -86,7 +101,7 @@ static bool check_match_endpoint(const char *path, const char *prefix, size_t pa
 	return strncmp(path, prefix, prefix_len) == 0;
 }
 
-static char *generate_response_with_body(const char *body, size_t body_len)
+static char *generate_response_with_body(response_body body)
 {
 	char *response = (char *)malloc(BUFFER_SIZE);
 	if (!response)
@@ -94,15 +109,14 @@ static char *generate_response_with_body(const char *body, size_t body_len)
 		return NULL;
 	}
 
-	const int content_length = snprintf(response, BUFFER_SIZE,
-																			"HTTP/1.1 200 OK\r\n"
-																			"Content-Type: text/plain\r\n"
-																			"Content-Length: %zu\r\n"
-																			"\r\n"
-																			"%s",
-																			body_len, body);
-
-	if (content_length < 0 || (size_t)content_length >= BUFFER_SIZE)
+	size_t content_length = (size_t)snprintf(response, BUFFER_SIZE,
+																					 "HTTP/1.1 200 OK\r\n"
+																					 "Content-Type: %s\r\n"
+																					 "Content-Length: %zu\r\n"
+																					 "\r\n"
+																					 "%s",
+																					 body.content_type, body.content_length, body.content);
+	if (content_length < 0 || content_length >= BUFFER_SIZE)
 	{
 		free(response);
 		return NULL;
@@ -113,7 +127,7 @@ static char *generate_response_with_body(const char *body, size_t body_len)
 
 // /echo/<text> endpoint
 // Returns allocated response buffer, or NULL on error
-static char *echo_endpoint(const char *path, const size_t path_len)
+static char *echo_endpoint(char *path, size_t path_len)
 {
 	if (!check_match_endpoint(path, ECHO_PATH_PREFIX, path_len, (size_t)ECHO_PREFIX_LEN))
 	{
@@ -121,35 +135,97 @@ static char *echo_endpoint(const char *path, const size_t path_len)
 	}
 
 	// Extract text after "/echo/"
-	const char *echo_text = path + ECHO_PREFIX_LEN + 1;
-	const size_t echo_text_len = path_len - ECHO_PREFIX_LEN - 1;
+	char *echo_text = path + ECHO_PREFIX_LEN + 1;
+	size_t echo_text_len = path_len - ECHO_PREFIX_LEN - 1;
 
-	return generate_response_with_body(echo_text, echo_text_len);
+	response_body body = {
+			.content_length = echo_text_len,
+			.content_type = "text/plain",
+			.content = echo_text};
+
+	return generate_response_with_body(body);
 }
 
 // /user-agent endpoint
 // User-Agent: <user-agent> header
 // Returns allocated response buffer, or NULL on error
-static char *user_agent_endpoint(const char *request, const char *path, const size_t path_len)
+static char *user_agent_endpoint(char *request, char *path, size_t path_len)
 {
 	if (!check_match_endpoint(path, USER_AGENT_PATH_PREFIX, path_len, (size_t)USER_AGENT_PREFIX_LEN))
 	{
 		return NULL;
 	}
 
-	const char *user_agent = extract_header_field(request, "User-Agent");
+	char *user_agent = extract_header_field(request, "User-Agent");
 	if (!user_agent)
 	{
 		return NULL;
 	}
 
-	return generate_response_with_body(user_agent, strlen(user_agent));
+	response_body body = {
+			.content_length = (size_t)strlen(user_agent),
+			.content_type = "text/plain",
+			.content = user_agent};
+
+	return generate_response_with_body(body);
 }
 
-static char *handle_endpoint(const char *request, const char *path)
+// /files/<extended-path> endpoint
+// Returns allocated response buffer, or NULL on error
+static char *files_endpoint(char *request, char *path, size_t path_len, program_args args)
+{
+	if (!args.dir_path)
+	{
+		return NULL;
+	}
+	if (!check_match_endpoint(path, FILES_PATH_PREFIX, path_len, (size_t)FILES_PREFIX_LEN))
+	{
+		return NULL;
+	}
+
+	// Extract filename after "/files/"
+	char *filename = path + FILES_PREFIX_LEN + 1;
+	char file_path[BUFFER_SIZE];
+	snprintf(file_path, sizeof(file_path), "%s%s", args.dir_path, filename);
+
+	FILE *file = fopen(file_path, "rb");
+	if (!file)
+	{
+		return NULL;
+	}
+
+	fseek(file, 0, SEEK_END);
+	long file_size = ftell(file);
+	rewind(file);
+	if (file_size < 0)
+	{
+		fclose(file);
+		return NULL;
+	}
+
+	char *file_content = malloc(file_size);
+	if (!file_content)
+	{
+		fclose(file);
+		return NULL;
+	}
+
+	size_t read_size = fread(file_content, 1, file_size, file);
+	fclose(file);
+	file_content[read_size] = '\0';
+
+	response_body body = {
+			.content_length = read_size,
+			.content_type = "application/octet-stream",
+			.content = file_content};
+
+	return generate_response_with_body(body);
+}
+
+static char *handle_endpoint(char *request, char *path, program_args args)
 {
 	char *response = NULL;
-	const size_t path_len = strlen(path);
+	size_t path_len = strlen(path);
 	if ((response = echo_endpoint(path, path_len)))
 	{
 		return response;
@@ -158,15 +234,19 @@ static char *handle_endpoint(const char *request, const char *path)
 	{
 		return response;
 	}
+	if ((response = files_endpoint(request, path, path_len, args)))
+	{
+		return response;
+	}
 	return response;
 }
 
 // Handle routing based on request path
 // Returns allocated response buffer (caller must free), or NULL on error
-static char *handle_request(const char *request, size_t request_len)
+static char *handle_request(char *request, size_t request_len, program_args args)
 {
 	char path_buffer[BUFFER_SIZE];
-	const int path_len = extract_path(request, request_len, path_buffer, sizeof(path_buffer));
+	int path_len = extract_path(request, request_len, path_buffer, sizeof(path_buffer));
 
 	if (path_len < 0)
 	{
@@ -186,7 +266,7 @@ static char *handle_request(const char *request, size_t request_len)
 	}
 
 	// Handle endpoint
-	char *response = handle_endpoint(request, path_buffer);
+	char *response = handle_endpoint(request, path_buffer, args);
 	if (response)
 	{
 		return response;
@@ -247,7 +327,7 @@ static int create_server_socket(void)
 
 // Process concurrent connections from multiple clients
 // Returns 0 on success, -1 on error
-static int process_clients(int server_fd)
+static int process_clients(int server_fd, program_args args)
 {
 	printf("Waiting for client connections...\n");
 
@@ -314,17 +394,17 @@ static int process_clients(int server_fd)
 			sd = client_sockets[i];
 			if (sd > 0 && FD_ISSET(sd, &readfds))
 			{
-				const ssize_t bytes_received = read(sd, read_buffer, sizeof(read_buffer) - 1);
+				ssize_t bytes_received = read(sd, read_buffer, sizeof(read_buffer) - 1);
 				if (bytes_received > 0)
 				{
 					read_buffer[bytes_received] = '\0';
 
-					char *response = handle_request(read_buffer, (size_t)bytes_received);
+					char *response = handle_request(read_buffer, (size_t)bytes_received, args);
 					if (response)
 					{
 						printf("Sending response:\n%s\n", response);
-						const size_t response_len = strlen(response);
-						const ssize_t bytes_sent = send(sd, response, response_len, 0);
+						size_t response_len = strlen(response);
+						ssize_t bytes_sent = send(sd, response, response_len, 0);
 
 						free(response);
 
@@ -353,13 +433,27 @@ static int process_clients(int server_fd)
 	return 0;
 }
 
-int main(void)
+static program_args handle_argument_flags(int argc, char *argv[])
+{
+	program_args args;
+	for (int i = 1; i < argc; i++)
+	{
+		if (strcmp(argv[i], "--directory") == 0 && i + 1 < argc)
+		{
+			char *directory = argv[++i];
+			args.dir_path = directory;
+		}
+	}
+	return args;
+}
+
+int main(int argc, char *argv[])
 {
 	// Disable output buffering
 	setbuf(stdout, NULL);
 	setbuf(stderr, NULL);
 
-	printf("Logs from your program will appear here!\n");
+	program_args args = handle_argument_flags(argc, argv);
 
 	int server_fd = create_server_socket();
 	if (server_fd == -1)
@@ -367,9 +461,9 @@ int main(void)
 		return 1;
 	}
 
-	const int result = process_clients(server_fd);
+	int result = process_clients(server_fd, args);
 
-	printf("Shutting down server...\n");
+	puts("Shutting down server...\n");
 	close(server_fd);
 
 	return (result == 0) ? 0 : 1;

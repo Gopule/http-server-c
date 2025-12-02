@@ -10,7 +10,7 @@ set -e # Exit early if any commands fail
 
 mkdir -p build
 gcc -o build/program src/main.c
-./build/program
+./build/program "$@"
 
 # Copied from .codecrafters/compile.sh
 #
