@@ -7,6 +7,7 @@
 #include <string.h>
 #include <errno.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 #define BUFFER_SIZE 1024
 #define PORT 4221
@@ -32,8 +33,7 @@ typedef struct
 	char *dir_path;
 } program_args;
 
-
-// Extract path from HTTP request line
+// Extract path from HTTP request
 static int extract_path(char *request, size_t request_len, char *path_buffer, size_t path_buffer_size)
 {
 	int path_idx = 0;
@@ -58,6 +58,8 @@ static int extract_path(char *request, size_t request_len, char *path_buffer, si
 	return path_idx;
 }
 
+// Extract specific header field from HTTP request
+// Returns allocated string (caller must free), or NULL if not found
 static char *extract_header_field(char *request, char *field_name)
 {
 	size_t field_name_len = strlen(field_name);
@@ -91,6 +93,54 @@ static char *extract_header_field(char *request, char *field_name)
 	return header_value;
 }
 
+// Extract method from HTTP request
+static int extract_method(char *request, size_t request_len, char *method_buffer, size_t method_buffer_size)
+{
+	int method_idx = 0;
+
+	for (int i = 0; i < request_len && method_idx < method_buffer_size - 1; i++)
+	{
+		method_buffer[method_idx++] = request[i];
+		if (request[i] == ' ')
+		{
+			break;
+		}
+	}
+
+	method_buffer[method_idx] = '\0';
+	return method_idx;
+}
+
+// Extract request body from HTTP request
+// Returns allocated string (caller must free), or NULL if not found
+static char *extract_request_body(char *request)
+{
+	char *str_content_len = extract_header_field(request, "Content-Length");
+	char *endptr;
+	errno = 0;
+
+	size_t content_len = (size_t)strtod(str_content_len, &endptr);
+	free(str_content_len);
+	if (errno != 0)
+	{
+		puts("Invalid Content-Length header\n");
+		return NULL;
+	}
+
+	size_t request_len = strlen(request);
+	char *request_body_start = request + request_len - content_len;
+	char *request_body = (char *)malloc(request_len * sizeof(char));
+	if (!request_body)
+	{
+		puts("Failed to allocate memory for request body\n");
+		return NULL;
+	}
+	strncpy(request_body, request_body_start, request_len);
+	request_body[content_len] = '\0';
+
+	return request_body;
+}
+
 static bool check_match_endpoint(char *path, char *prefix, size_t path_len, size_t prefix_len)
 {
 	if (prefix_len > path_len)
@@ -116,6 +166,10 @@ static char *generate_response_with_body(response_body body)
 																					 "\r\n"
 																					 "%s",
 																					 body.content_type, body.content_length, body.content);
+	if (body.content != NULL)
+	{
+		free(body.content);
+	}
 	if (content_length < 0 || content_length >= BUFFER_SIZE)
 	{
 		free(response);
@@ -123,6 +177,108 @@ static char *generate_response_with_body(response_body body)
 	}
 
 	return response;
+}
+
+static char *generate_created_response()
+{
+	char *response = (char *)malloc(BUFFER_SIZE);
+	if (!response)
+	{
+		return NULL;
+	}
+	strcpy(response, "HTTP/1.1 201 Created\r\n\r\n");
+	return response;
+}
+
+static void mkdir_p(const char *path, mode_t mode)
+{
+	char dir_path[BUFFER_SIZE];
+	char *p = NULL;
+
+	snprintf(dir_path, sizeof(dir_path), "%s", path);
+	size_t len = strlen(dir_path);
+	if (dir_path[len - 1] == '/')
+	{
+		dir_path[len - 1] = '\0';
+	}
+	for (p = dir_path + 1; *p; p++)
+	{
+		if (*p == '/')
+		{
+			*p = '\0';
+			mkdir(dir_path, mode);
+			*p = '/';
+		}
+	}
+	mkdir(dir_path, mode);
+}
+
+static char *get_file(char *filename, char *dir_path)
+{
+	char file_path[BUFFER_SIZE];
+	snprintf(file_path, sizeof(file_path), "%s%s", dir_path, filename);
+
+	FILE *file = fopen(file_path, "rb");
+	if (!file)
+	{
+		printf("Failed to open file for path: %s\n", file_path);
+		return NULL;
+	}
+
+	fseek(file, 0, SEEK_END);
+	long file_size = ftell(file);
+	rewind(file);
+	if (file_size < 0)
+	{
+		fclose(file);
+		return NULL;
+	}
+
+	char *file_content = malloc(file_size * sizeof(char));
+	if (!file_content)
+	{
+		fclose(file);
+		return NULL;
+	}
+
+	size_t read_size = fread(file_content, 1, file_size, file);
+	fclose(file);
+	file_content[read_size] = '\0';
+
+	response_body body = {
+			.content_length = read_size,
+			.content_type = "application/octet-stream",
+			.content = file_content};
+
+	return generate_response_with_body(body);
+}
+
+static char *post_file(char *request, char *filename, char *dir_path)
+{
+	mkdir_p(dir_path, 0755);
+
+	char file_path[BUFFER_SIZE];
+	snprintf(file_path, sizeof(file_path), "%s%s", dir_path, filename);
+
+	FILE *file = fopen(file_path, "ab");
+	if (file == NULL)
+	{
+		printf("Failed to open file for path: %s\n", file_path);
+		return NULL;
+	}
+
+	char *file_content = extract_request_body(request);
+	if (file_content == NULL)
+	{
+		puts("Failed to extract request body\n");
+		fclose(file);
+		return NULL;
+	}
+	fputs(file_content, file);
+	fclose(file);
+	free(file_content);
+
+	return generate_created_response();
 }
 
 // /echo/<text> endpoint
@@ -138,10 +294,18 @@ static char *echo_endpoint(char *path, size_t path_len)
 	char *echo_text = path + ECHO_PREFIX_LEN + 1;
 	size_t echo_text_len = path_len - ECHO_PREFIX_LEN - 1;
 
+	char *echo_text_copy = (char *)malloc(echo_text_len + 1);
+	if (!echo_text_copy)
+	{
+		return NULL;
+	}
+	strncpy(echo_text_copy, echo_text, echo_text_len);
+	echo_text_copy[echo_text_len] = '\0';
+
 	response_body body = {
 			.content_length = echo_text_len,
 			.content_type = "text/plain",
-			.content = echo_text};
+			.content = echo_text_copy};
 
 	return generate_response_with_body(body);
 }
@@ -172,7 +336,7 @@ static char *user_agent_endpoint(char *request, char *path, size_t path_len)
 
 // /files/<extended-path> endpoint
 // Returns allocated response buffer, or NULL on error
-static char *files_endpoint(char *request, char *path, size_t path_len, program_args args)
+static char *files_endpoint(char *request, char *path, size_t path_len, char *method, program_args args)
 {
 	if (!args.dir_path)
 	{
@@ -185,44 +349,21 @@ static char *files_endpoint(char *request, char *path, size_t path_len, program_
 
 	// Extract filename after "/files/"
 	char *filename = path + FILES_PREFIX_LEN + 1;
-	char file_path[BUFFER_SIZE];
-	snprintf(file_path, sizeof(file_path), "%s%s", args.dir_path, filename);
+	char *dir_path = args.dir_path;
 
-	FILE *file = fopen(file_path, "rb");
-	if (!file)
+	if (strncmp(method, "GET", 3) == 0)
 	{
-		return NULL;
+		return get_file(filename, dir_path);
+	}
+	else if (strncmp(method, "POST", 4) == 0)
+	{
+		return post_file(request, filename, dir_path);
 	}
 
-	fseek(file, 0, SEEK_END);
-	long file_size = ftell(file);
-	rewind(file);
-	if (file_size < 0)
-	{
-		fclose(file);
-		return NULL;
-	}
-
-	char *file_content = malloc(file_size);
-	if (!file_content)
-	{
-		fclose(file);
-		return NULL;
-	}
-
-	size_t read_size = fread(file_content, 1, file_size, file);
-	fclose(file);
-	file_content[read_size] = '\0';
-
-	response_body body = {
-			.content_length = read_size,
-			.content_type = "application/octet-stream",
-			.content = file_content};
-
-	return generate_response_with_body(body);
+	return NULL;
 }
 
-static char *handle_endpoint(char *request, char *path, program_args args)
+static char *handle_endpoint(char *request, char *path, char *method, program_args args)
 {
 	char *response = NULL;
 	size_t path_len = strlen(path);
@@ -234,7 +375,7 @@ static char *handle_endpoint(char *request, char *path, program_args args)
 	{
 		return response;
 	}
-	if ((response = files_endpoint(request, path, path_len, args)))
+	if ((response = files_endpoint(request, path, path_len, method, args)))
 	{
 		return response;
 	}
@@ -246,9 +387,12 @@ static char *handle_endpoint(char *request, char *path, program_args args)
 static char *handle_request(char *request, size_t request_len, program_args args)
 {
 	char path_buffer[BUFFER_SIZE];
-	int path_len = extract_path(request, request_len, path_buffer, sizeof(path_buffer));
+	char method_buffer[sizeof(char) * 5];
 
-	if (path_len < 0)
+	int path_len = extract_path(request, request_len, path_buffer, sizeof(path_buffer));
+	int method_len = extract_method(request, request_len, method_buffer, sizeof(method_buffer));
+
+	if (path_len < 0 || method_len < 0)
 	{
 		return NULL;
 	}
@@ -266,7 +410,7 @@ static char *handle_request(char *request, size_t request_len, program_args args
 	}
 
 	// Handle endpoint
-	char *response = handle_endpoint(request, path_buffer, args);
+	char *response = handle_endpoint(request, path_buffer, method_buffer, args);
 	if (response)
 	{
 		return response;
