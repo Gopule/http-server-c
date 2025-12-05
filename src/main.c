@@ -64,7 +64,7 @@ static char *extract_header_field(char *request, char *field_name)
 {
 	size_t field_name_len = strlen(field_name);
 	char *header_start = strstr(request, field_name);
-	if (!header_start)
+	if (header_start == NULL)
 	{
 		return NULL;
 	}
@@ -156,13 +156,13 @@ static char *generate_encoding_reponse_header(char *request)
 {
 	char *encoding_type = extract_header_field(request, "Accept-Encoding");
 	char *encoding = (char *)malloc(BUFFER_SIZE);
-	if (encoding_type == NULL || strcmp(encoding_type, "gzip") != 0)
+	if (encoding_type == NULL || strstr(encoding_type, "gzip") == NULL)
 	{
 		encoding[0] = '\0';
 	}
 	else
 	{
-		snprintf(encoding, BUFFER_SIZE, "Content-Encoding: %s\r\n", encoding_type);
+		snprintf(encoding, BUFFER_SIZE, "Content-Encoding: %s\r\n", "gzip");
 	}
 	return encoding;
 }
