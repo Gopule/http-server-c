@@ -151,7 +151,23 @@ static bool check_match_endpoint(char *path, char *prefix, size_t path_len, size
 	return strncmp(path, prefix, prefix_len) == 0;
 }
 
-static char *generate_response_with_body(response_body body)
+// Returns allocated string (caller must free), or NULL if not found
+static char *generate_encoding_reponse_header(char *request)
+{
+	char *encoding_type = extract_header_field(request, "Accept-Encoding");
+	char *encoding = (char *)malloc(BUFFER_SIZE);
+	if (encoding_type == NULL || strcmp(encoding_type, "gzip") != 0)
+	{
+		encoding[0] = '\0';
+	}
+	else
+	{
+		snprintf(encoding, BUFFER_SIZE, "Content-Encoding: %s\r\n", encoding_type);
+	}
+	return encoding;
+}
+
+static char *generate_response_with_body(char *request, response_body body)
 {
 	char *response = (char *)malloc(BUFFER_SIZE);
 	if (!response)
@@ -159,13 +175,16 @@ static char *generate_response_with_body(response_body body)
 		return NULL;
 	}
 
+	char *encoding = generate_encoding_reponse_header(request);
 	size_t content_length = (size_t)snprintf(response, BUFFER_SIZE,
 																					 "HTTP/1.1 200 OK\r\n"
 																					 "Content-Type: %s\r\n"
 																					 "Content-Length: %zu\r\n"
+																					 "%s"
 																					 "\r\n"
 																					 "%s",
-																					 body.content_type, body.content_length, body.content);
+																					 body.content_type, body.content_length, encoding, body.content);
+	free(encoding);
 	if (body.content != NULL)
 	{
 		free(body.content);
@@ -213,7 +232,7 @@ static void mkdir_p(const char *path, mode_t mode)
 	mkdir(dir_path, mode);
 }
 
-static char *get_file(char *filename, char *dir_path)
+static char *get_file(char *request, char *filename, char *dir_path)
 {
 	char file_path[BUFFER_SIZE];
 	snprintf(file_path, sizeof(file_path), "%s%s", dir_path, filename);
@@ -250,7 +269,7 @@ static char *get_file(char *filename, char *dir_path)
 			.content_type = "application/octet-stream",
 			.content = file_content};
 
-	return generate_response_with_body(body);
+	return generate_response_with_body(request, body);
 }
 
 static char *post_file(char *request, char *filename, char *dir_path)
@@ -283,7 +302,7 @@ static char *post_file(char *request, char *filename, char *dir_path)
 
 // /echo/<text> endpoint
 // Returns allocated response buffer, or NULL on error
-static char *echo_endpoint(char *path, size_t path_len)
+static char *echo_endpoint(char *request, char *path, size_t path_len)
 {
 	if (!check_match_endpoint(path, ECHO_PATH_PREFIX, path_len, (size_t)ECHO_PREFIX_LEN))
 	{
@@ -307,7 +326,7 @@ static char *echo_endpoint(char *path, size_t path_len)
 			.content_type = "text/plain",
 			.content = echo_text_copy};
 
-	return generate_response_with_body(body);
+	return generate_response_with_body(request, body);
 }
 
 // /user-agent endpoint
@@ -331,7 +350,7 @@ static char *user_agent_endpoint(char *request, char *path, size_t path_len)
 			.content_type = "text/plain",
 			.content = user_agent};
 
-	return generate_response_with_body(body);
+	return generate_response_with_body(request, body);
 }
 
 // /files/<extended-path> endpoint
@@ -353,7 +372,7 @@ static char *files_endpoint(char *request, char *path, size_t path_len, char *me
 
 	if (strncmp(method, "GET", 3) == 0)
 	{
-		return get_file(filename, dir_path);
+		return get_file(request, filename, dir_path);
 	}
 	else if (strncmp(method, "POST", 4) == 0)
 	{
@@ -367,7 +386,7 @@ static char *handle_endpoint(char *request, char *path, char *method, program_ar
 {
 	char *response = NULL;
 	size_t path_len = strlen(path);
-	if ((response = echo_endpoint(path, path_len)))
+	if ((response = echo_endpoint(request, path, path_len)))
 	{
 		return response;
 	}
