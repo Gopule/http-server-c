@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <zlib.h>
 
 #define BUFFER_SIZE 1024
 #define PORT 4221
@@ -152,61 +153,89 @@ static bool check_match_endpoint(char *path, char *prefix, size_t path_len, size
 }
 
 // Returns allocated string (caller must free), or NULL if not found
-static char *generate_encoding_reponse_header(char *request)
+static bool generate_encoding_reponse_header(char *request)
 {
 	char *encoding_type = extract_header_field(request, "Accept-Encoding");
-	char *encoding = (char *)malloc(BUFFER_SIZE);
-	if (encoding_type == NULL || strstr(encoding_type, "gzip") == NULL)
+	if (encoding_type == NULL)
 	{
-		encoding[0] = '\0';
+		return false;
+	}
+	if (strstr(encoding_type, "gzip") == NULL)
+	{
+		free(encoding_type);
+		return false;
+	}
+
+	free(encoding_type);
+	return true;
+}
+
+static void gzipCompress(z_stream *zs, response_body *r_body)
+{
+	deflateInit2(zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 | 16, 8, Z_DEFAULT_STRATEGY);
+	uLong body_len = (uLong)r_body->content_length;
+	size_t compressed_max = (size_t)deflateBound(zs, body_len);
+	Bytef *compressed_body = (Bytef *)malloc(compressed_max);
+
+	zs->next_in = (Bytef *)r_body->content;
+	zs->avail_in = (uInt)body_len;
+	zs->next_out = compressed_body;
+	zs->avail_out = (uInt)compressed_max;
+
+	deflate(zs, Z_FINISH);
+	deflateEnd(zs);
+
+	r_body->content = (char *)compressed_body;
+	r_body->content_length = (size_t)zs->total_out;
+}
+
+static bool generate_response_with_body(char *request, response_body r_body, int sd)
+{
+	char *header = (char *)malloc(BUFFER_SIZE);
+	if (!header)
+	{
+		return false;
+	}
+
+	bool is_gzip_encoding = generate_encoding_reponse_header(request);
+	z_stream zs = {0};
+
+	if (is_gzip_encoding)
+	{
+		gzipCompress(&zs, &r_body);
+
+		snprintf(header, BUFFER_SIZE,
+						 "HTTP/1.1 200 OK\r\n"
+						 "Content-Type: %s\r\n"
+						 "Content-Encoding: gzip\r\n"
+						 "Content-Length: %lu\r\n"
+						 "\r\n",
+						 r_body.content_type, (uLongf)r_body.content_length);
+
+		send(sd, header, strlen(header), 0);
+		send(sd, (unsigned char *)r_body.content, (uLongf)r_body.content_length, 0);
 	}
 	else
 	{
-		snprintf(encoding, BUFFER_SIZE, "Content-Encoding: %s\r\n", "gzip");
-	}
-	return encoding;
-}
-
-static char *generate_response_with_body(char *request, response_body body)
-{
-	char *response = (char *)malloc(BUFFER_SIZE);
-	if (!response)
-	{
-		return NULL;
+		snprintf(header, BUFFER_SIZE,
+						 "HTTP/1.1 200 OK\r\n"
+						 "Content-Type: %s\r\n"
+						 "Content-Length: %zu\r\n"
+						 "\r\n",
+						 r_body.content_type, r_body.content_length);
+		send(sd, header, strlen(header), 0);
+		send(sd, r_body.content, r_body.content_length, 0);
 	}
 
-	char *encoding = generate_encoding_reponse_header(request);
-	size_t content_length = (size_t)snprintf(response, BUFFER_SIZE,
-																					 "HTTP/1.1 200 OK\r\n"
-																					 "Content-Type: %s\r\n"
-																					 "Content-Length: %zu\r\n"
-																					 "%s"
-																					 "\r\n"
-																					 "%s",
-																					 body.content_type, body.content_length, encoding, body.content);
-	free(encoding);
-	if (body.content != NULL)
-	{
-		free(body.content);
-	}
-	if (content_length < 0 || content_length >= BUFFER_SIZE)
-	{
-		free(response);
-		return NULL;
-	}
+	free(header);
 
-	return response;
-}
-
-static char *generate_created_response()
-{
-	char *response = (char *)malloc(BUFFER_SIZE);
-	if (!response)
+	if (r_body.content != NULL)
 	{
-		return NULL;
+		free(r_body.content);
 	}
-	strcpy(response, "HTTP/1.1 201 Created\r\n\r\n");
-	return response;
+	puts("Response sent successfully\n");
+
+	return true;
 }
 
 static void mkdir_p(const char *path, mode_t mode)
@@ -232,7 +261,7 @@ static void mkdir_p(const char *path, mode_t mode)
 	mkdir(dir_path, mode);
 }
 
-static char *get_file(char *request, char *filename, char *dir_path)
+static bool get_file(char *request, char *filename, char *dir_path, int sd)
 {
 	char file_path[BUFFER_SIZE];
 	snprintf(file_path, sizeof(file_path), "%s%s", dir_path, filename);
@@ -241,7 +270,7 @@ static char *get_file(char *request, char *filename, char *dir_path)
 	if (!file)
 	{
 		printf("Failed to open file for path: %s\n", file_path);
-		return NULL;
+		return false;
 	}
 
 	fseek(file, 0, SEEK_END);
@@ -250,14 +279,14 @@ static char *get_file(char *request, char *filename, char *dir_path)
 	if (file_size < 0)
 	{
 		fclose(file);
-		return NULL;
+		return false;
 	}
 
 	char *file_content = malloc(file_size * sizeof(char));
 	if (!file_content)
 	{
 		fclose(file);
-		return NULL;
+		return false;
 	}
 
 	size_t read_size = fread(file_content, 1, file_size, file);
@@ -269,10 +298,10 @@ static char *get_file(char *request, char *filename, char *dir_path)
 			.content_type = "application/octet-stream",
 			.content = file_content};
 
-	return generate_response_with_body(request, body);
+	return generate_response_with_body(request, body, sd);
 }
 
-static char *post_file(char *request, char *filename, char *dir_path)
+static bool post_file(char *request, char *filename, char *dir_path, int sd)
 {
 	mkdir_p(dir_path, 0755);
 
@@ -283,7 +312,7 @@ static char *post_file(char *request, char *filename, char *dir_path)
 	if (file == NULL)
 	{
 		printf("Failed to open file for path: %s\n", file_path);
-		return NULL;
+		return false;
 	}
 
 	char *file_content = extract_request_body(request);
@@ -291,22 +320,24 @@ static char *post_file(char *request, char *filename, char *dir_path)
 	{
 		puts("Failed to extract request body\n");
 		fclose(file);
-		return NULL;
+		return false;
 	}
 	fputs(file_content, file);
 	fclose(file);
 	free(file_content);
 
-	return generate_created_response();
+	char response[] = "HTTP/1.1 201 Created\r\n\r\n";
+	send(sd, response, strlen(response), 0);
+	return true;
 }
 
 // /echo/<text> endpoint
 // Returns allocated response buffer, or NULL on error
-static char *echo_endpoint(char *request, char *path, size_t path_len)
+static bool echo_endpoint(char *request, char *path, size_t path_len, int sd)
 {
 	if (!check_match_endpoint(path, ECHO_PATH_PREFIX, path_len, (size_t)ECHO_PREFIX_LEN))
 	{
-		return NULL;
+		return false;
 	}
 
 	// Extract text after "/echo/"
@@ -316,7 +347,7 @@ static char *echo_endpoint(char *request, char *path, size_t path_len)
 	char *echo_text_copy = (char *)malloc(echo_text_len + 1);
 	if (!echo_text_copy)
 	{
-		return NULL;
+		return false;
 	}
 	strncpy(echo_text_copy, echo_text, echo_text_len);
 	echo_text_copy[echo_text_len] = '\0';
@@ -326,23 +357,23 @@ static char *echo_endpoint(char *request, char *path, size_t path_len)
 			.content_type = "text/plain",
 			.content = echo_text_copy};
 
-	return generate_response_with_body(request, body);
+	return generate_response_with_body(request, body, sd);
 }
 
 // /user-agent endpoint
 // User-Agent: <user-agent> header
 // Returns allocated response buffer, or NULL on error
-static char *user_agent_endpoint(char *request, char *path, size_t path_len)
+static bool user_agent_endpoint(char *request, char *path, size_t path_len, int sd)
 {
 	if (!check_match_endpoint(path, USER_AGENT_PATH_PREFIX, path_len, (size_t)USER_AGENT_PREFIX_LEN))
 	{
-		return NULL;
+		return false;
 	}
 
 	char *user_agent = extract_header_field(request, "User-Agent");
 	if (!user_agent)
 	{
-		return NULL;
+		return false;
 	}
 
 	response_body body = {
@@ -350,20 +381,20 @@ static char *user_agent_endpoint(char *request, char *path, size_t path_len)
 			.content_type = "text/plain",
 			.content = user_agent};
 
-	return generate_response_with_body(request, body);
+	return generate_response_with_body(request, body, sd);
 }
 
 // /files/<extended-path> endpoint
 // Returns allocated response buffer, or NULL on error
-static char *files_endpoint(char *request, char *path, size_t path_len, char *method, program_args args)
+static bool files_endpoint(char *request, char *path, size_t path_len, char *method, program_args args, int sd)
 {
 	if (!args.dir_path)
 	{
-		return NULL;
+		return false;
 	}
 	if (!check_match_endpoint(path, FILES_PATH_PREFIX, path_len, (size_t)FILES_PREFIX_LEN))
 	{
-		return NULL;
+		return false;
 	}
 
 	// Extract filename after "/files/"
@@ -372,38 +403,38 @@ static char *files_endpoint(char *request, char *path, size_t path_len, char *me
 
 	if (strncmp(method, "GET", 3) == 0)
 	{
-		return get_file(request, filename, dir_path);
+		return get_file(request, filename, dir_path, sd);
 	}
 	else if (strncmp(method, "POST", 4) == 0)
 	{
-		return post_file(request, filename, dir_path);
+		return post_file(request, filename, dir_path, sd);
 	}
 
-	return NULL;
+	return false;
 }
 
-static char *handle_endpoint(char *request, char *path, char *method, program_args args)
+static bool handle_endpoint(char *request, char *path, char *method, program_args args, int sd)
 {
-	char *response = NULL;
+	bool successful_response = false;
 	size_t path_len = strlen(path);
-	if ((response = echo_endpoint(request, path, path_len)))
+	if ((successful_response = echo_endpoint(request, path, path_len, sd)))
 	{
-		return response;
+		return successful_response;
 	}
-	if ((response = user_agent_endpoint(request, path, path_len)))
+	if ((successful_response = user_agent_endpoint(request, path, path_len, sd)))
 	{
-		return response;
+		return successful_response;
 	}
-	if ((response = files_endpoint(request, path, path_len, method, args)))
+	if ((successful_response = files_endpoint(request, path, path_len, method, args, sd)))
 	{
-		return response;
+		return successful_response;
 	}
-	return response;
+	return false;
 }
 
 // Handle routing based on request path
 // Returns allocated response buffer (caller must free), or NULL on error
-static char *handle_request(char *request, size_t request_len, program_args args)
+static void handle_request(char *request, size_t request_len, program_args args, int sd)
 {
 	char path_buffer[BUFFER_SIZE];
 	char method_buffer[sizeof(char) * 5];
@@ -413,36 +444,28 @@ static char *handle_request(char *request, size_t request_len, program_args args
 
 	if (path_len < 0 || method_len < 0)
 	{
-		return NULL;
+		return;
 	}
 
 	// Handle root path
 	if (strcmp(path_buffer, "/") == 0)
 	{
-		char *response = (char *)malloc(BUFFER_SIZE);
-		if (!response)
-		{
-			return NULL;
-		}
-		strcpy(response, "HTTP/1.1 200 OK\r\n\r\n");
-		return response;
+		char response[] = "HTTP/1.1 200 OK\r\n\r\n";
+		send(sd, response, strlen(response), 0);
+		return;
 	}
 
 	// Handle endpoint
-	char *response = handle_endpoint(request, path_buffer, method_buffer, args);
-	if (response)
+	bool successful_response = handle_endpoint(request, path_buffer, method_buffer, args, sd);
+	if (successful_response)
 	{
-		return response;
+		return;
 	}
 
 	// Default to 404
-	char *response_404 = (char *)malloc(BUFFER_SIZE);
-	if (!response_404)
-	{
-		return NULL;
-	}
-	strcpy(response_404, "HTTP/1.1 404 Not Found\r\n\r\n");
-	return response_404;
+	char response[] = "HTTP/1.1 404 Not Found\r\n\r\n";
+	send(sd, response, strlen(response), 0);
+	return;
 }
 
 // Create and configure server socket
@@ -562,24 +585,7 @@ static int process_clients(int server_fd, program_args args)
 				{
 					read_buffer[bytes_received] = '\0';
 
-					char *response = handle_request(read_buffer, (size_t)bytes_received, args);
-					if (response)
-					{
-						printf("Sending response:\n%s\n", response);
-						size_t response_len = strlen(response);
-						ssize_t bytes_sent = send(sd, response, response_len, 0);
-
-						free(response);
-
-						if (bytes_sent < 0 || (size_t)bytes_sent != response_len)
-						{
-							fprintf(stderr, "Failed to send response: %s\n", strerror(errno));
-						}
-					}
-					else
-					{
-						fprintf(stderr, "Failed to generate response\n");
-					}
+					handle_request(read_buffer, (size_t)bytes_received, args, sd);
 				}
 				else
 				{
