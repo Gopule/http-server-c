@@ -9,5 +9,6 @@
 set -e  # Exit early if any commands fail
 
 mkdir -p build
-gcc -o build/http-server src/main.c -lz
+sources=$(find src -name '*.c' | tr '\n' ' ')
+gcc -o build/http-server -I src $sources -lz
 exec $(dirname "$0")/build/http-server "$@"
