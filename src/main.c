@@ -1,26 +1,28 @@
-#include <stdio.h>
-#include <stdlib.h>
-#include <stdbool.h>
-#include <sys/socket.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
-#include <errno.h>
-#include <unistd.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 #include <zlib.h>
 
 #define BUFFER_SIZE 1024
-#define PORT 4221
 #define CONNECTION_BACKLOG 5
 #define MAX_CLIENTS 100
+#define PORT 4221
 
+#define CLIENT_TIMEOUT 15
 #define ECHO_PATH_PREFIX "/echo"
 #define ECHO_PREFIX_LEN 5
-#define USER_AGENT_PATH_PREFIX "/user-agent"
-#define USER_AGENT_PREFIX_LEN 11
 #define FILES_PATH_PREFIX "/files"
 #define FILES_PREFIX_LEN 6
+#define USER_AGENT_PATH_PREFIX "/user-agent"
+#define USER_AGENT_PREFIX_LEN 11
 
 typedef struct
 {
@@ -33,6 +35,12 @@ typedef struct
 {
 	char *dir_path;
 } program_args;
+
+typedef struct
+{
+	int fd;
+	time_t last_active;
+} client_connection;
 
 // Extract path from HTTP request
 static int extract_path(char *request, size_t request_len, char *path_buffer, size_t path_buffer_size)
@@ -521,8 +529,8 @@ static int process_clients(int server_fd, program_args args)
 	socklen_t client_addr_len = sizeof(client_addr);
 
 	fd_set readfds;
-	int client_sockets[MAX_CLIENTS] = {0}, i, sd, max_sd, activity;
-	char read_buffer[BUFFER_SIZE];
+	client_connection client_connections[MAX_CLIENTS] = {0};
+	int i, sd, max_sd, activity;
 
 	while (true)
 	{
@@ -533,7 +541,7 @@ static int process_clients(int server_fd, program_args args)
 		// add client sockets to set
 		for (i = 0; i < MAX_CLIENTS; i++)
 		{
-			sd = client_sockets[i];
+			sd = client_connections[i].fd;
 			if (sd > 0)
 			{
 				FD_SET(sd, &readfds);
@@ -565,10 +573,10 @@ static int process_clients(int server_fd, program_args args)
 
 			for (i = 0; i < MAX_CLIENTS; i++)
 			{
-				if (client_sockets[i] == 0)
+				if (client_connections[i].fd == 0)
 				{
 					// add new client socket to array of sockets
-					client_sockets[i] = sd;
+					client_connections[i] = (client_connection){.fd = sd, .last_active = time(NULL)};
 					break;
 				}
 			}
@@ -577,25 +585,40 @@ static int process_clients(int server_fd, program_args args)
 		// check and process activity on queued client sockets
 		for (int i = 0; i < MAX_CLIENTS; i++)
 		{
-			sd = client_sockets[i];
+			client_connection c_conn = client_connections[i];
+			sd = c_conn.fd;
+			char *request = (char *)malloc(BUFFER_SIZE);
+			if (request == NULL)
+			{
+				puts("Failed to allocate memory for request buffer\n");
+				close(sd);
+				client_connections[i] = (client_connection){0};
+				free(request);
+				continue;
+			}
+
 			if (sd > 0 && FD_ISSET(sd, &readfds))
 			{
-				ssize_t bytes_received = read(sd, read_buffer, sizeof(read_buffer) - 1);
+				ssize_t bytes_received = read(sd, request, BUFFER_SIZE - 1);
+
+				time_t now = time(NULL);
+				if (difftime(now, c_conn.last_active) > CLIENT_TIMEOUT)
+				{
+					puts("Client connection timed out\n");
+					close(sd);
+					client_connections[i] = (client_connection){0};
+					free(request);
+					continue;
+				}
+
 				if (bytes_received > 0)
 				{
-					read_buffer[bytes_received] = '\0';
-
-					handle_request(read_buffer, (size_t)bytes_received, args, sd);
+					request[bytes_received] = '\0';
+					handle_request(request, (size_t)bytes_received, args, sd);
+					time(&client_connections[i].last_active);
 				}
-				else
-				{
-					puts("Failed to read response\n");
-				}
-
-				// close client socket after processing request
-				close(sd);
-				client_sockets[i] = 0;
 			}
+			free(request);
 		}
 	}
 
