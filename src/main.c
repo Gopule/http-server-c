@@ -42,7 +42,7 @@ typedef struct
 	time_t last_active;
 } client_connection;
 
-// Extract path from HTTP request
+// Extract request path from the request line (e.g. "GET /echo/foo HTTP/1.1" -> "/echo/foo").
 static int extract_path(char *request, size_t request_len, char *path_buffer, size_t path_buffer_size)
 {
 	int path_idx = 0;
@@ -125,26 +125,36 @@ static int extract_method(char *request, size_t request_len, char *method_buffer
 static char *extract_request_body(char *request)
 {
 	char *str_content_len = extract_header_field(request, "Content-Length");
+	if (str_content_len == NULL)
+	{
+		return NULL;
+	}
+
 	char *endptr;
 	errno = 0;
-
-	size_t content_len = (size_t)strtod(str_content_len, &endptr);
+	size_t content_len = (size_t)strtol(str_content_len, &endptr, 10);
 	free(str_content_len);
-	if (errno != 0)
+	if (errno != 0 || content_len < 0 || endptr == str_content_len)
 	{
-		puts("Invalid Content-Length header\n");
+		fprintf(stderr, "Invalid Content-Length header\n");
 		return NULL;
 	}
 
 	size_t request_len = strlen(request);
-	char *request_body_start = request + request_len - content_len;
-	char *request_body = (char *)malloc(request_len * sizeof(char));
-	if (!request_body)
+	if (content_len > request_len)
 	{
-		puts("Failed to allocate memory for request body\n");
+		fprintf(stderr, "Content-Length exceeds request size\n");
 		return NULL;
 	}
-	strncpy(request_body, request_body_start, request_len);
+	char *request_body_start = request + request_len - content_len;
+
+	char *request_body = (char *)malloc(content_len + 1);
+	if (!request_body)
+	{
+		fprintf(stderr, "Failed to allocate memory for request body\n");
+		return NULL;
+	}
+	memcpy(request_body, request_body_start, content_len);
 	request_body[content_len] = '\0';
 
 	return request_body;
@@ -158,24 +168,6 @@ static bool check_match_endpoint(char *path, char *prefix, size_t path_len, size
 	}
 
 	return strncmp(path, prefix, prefix_len) == 0;
-}
-
-// Returns allocated string (caller must free), or NULL if not found
-static bool generate_encoding_reponse_header(char *request)
-{
-	char *encoding_type = extract_header_field(request, "Accept-Encoding");
-	if (encoding_type == NULL)
-	{
-		return false;
-	}
-	if (strstr(encoding_type, "gzip") == NULL)
-	{
-		free(encoding_type);
-		return false;
-	}
-
-	free(encoding_type);
-	return true;
 }
 
 static bool has_header_field_value(char *request, char *field, char *value)
@@ -195,25 +187,41 @@ static bool has_header_field_value(char *request, char *field, char *value)
 	return true;
 }
 
-static void gzipCompress(z_stream *zs, response_body *r_body)
+static bool gzipCompress(z_stream *zs, response_body *r_body)
 {
-	deflateInit2(zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 | 16, 8, Z_DEFAULT_STRATEGY);
+	if (deflateInit2(zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 | 16, 8, Z_DEFAULT_STRATEGY) != Z_OK)
+	{
+		return false;
+	}
 	uLong body_len = (uLong)r_body->content_length;
 	size_t compressed_max = (size_t)deflateBound(zs, body_len);
 	Bytef *compressed_body = (Bytef *)malloc(compressed_max);
+	if (!compressed_body)
+	{
+		deflateEnd(zs);
+		return false;
+	}
 
 	zs->next_in = (Bytef *)r_body->content;
 	zs->avail_in = (uInt)body_len;
 	zs->next_out = compressed_body;
 	zs->avail_out = (uInt)compressed_max;
 
-	deflate(zs, Z_FINISH);
+	if (deflate(zs, Z_FINISH) != Z_STREAM_END)
+	{
+		free(compressed_body);
+		deflateEnd(zs);
+		return false;
+	}
 	deflateEnd(zs);
 
+	free(r_body->content);
 	r_body->content = (char *)compressed_body;
 	r_body->content_length = (size_t)zs->total_out;
+	return true;
 }
 
+// Send HTTP 200 with body; use gzip if Accept-Encoding: gzip and compression succeeds.
 static bool generate_response_with_body(char *request, response_body r_body, int sd)
 {
 	char *header = (char *)malloc(BUFFER_SIZE);
@@ -223,13 +231,11 @@ static bool generate_response_with_body(char *request, response_body r_body, int
 	}
 
 	bool client_wants_close = has_header_field_value(request, "Connection", "close");
-	bool is_gzip_encoding = generate_encoding_reponse_header(request);
+	bool gzip_encoding = has_header_field_value(request, "Accept-Encoding", "gzip");
 	z_stream zs = {0};
 
-	if (is_gzip_encoding)
+	if (gzip_encoding && gzipCompress(&zs, &r_body))
 	{
-		gzipCompress(&zs, &r_body);
-
 		snprintf(header, BUFFER_SIZE,
 						 "HTTP/1.1 200 OK\r\n"
 						 "Content-Type: %s\r\n"
@@ -261,11 +267,11 @@ static bool generate_response_with_body(char *request, response_body r_body, int
 	{
 		free(r_body.content);
 	}
-	puts("Response sent successfully\n");
 
 	return true;
 }
 
+// Create directory and any missing parent directories (like mkdir -p).
 static void mkdir_p(const char *path, mode_t mode)
 {
 	char dir_path[BUFFER_SIZE];
@@ -289,6 +295,7 @@ static void mkdir_p(const char *path, mode_t mode)
 	mkdir(dir_path, mode);
 }
 
+// Serve file from dir_path + filename as application/octet-stream (GET /files/...).
 static bool get_file(char *request, char *filename, char *dir_path, int sd)
 {
 	char file_path[BUFFER_SIZE];
@@ -310,14 +317,14 @@ static bool get_file(char *request, char *filename, char *dir_path, int sd)
 		return false;
 	}
 
-	char *file_content = malloc(file_size * sizeof(char));
+	char *file_content = malloc((size_t)(file_size + 1));
 	if (!file_content)
 	{
 		fclose(file);
 		return false;
 	}
 
-	size_t read_size = fread(file_content, 1, file_size, file);
+	size_t read_size = fread(file_content, 1, (size_t)file_size, file);
 	fclose(file);
 	file_content[read_size] = '\0';
 
@@ -329,6 +336,7 @@ static bool get_file(char *request, char *filename, char *dir_path, int sd)
 	return generate_response_with_body(request, body, sd);
 }
 
+// Write request body to dir_path + filename; create parent dirs if needed (POST /files/...).
 static bool post_file(char *request, char *filename, char *dir_path, int sd)
 {
 	mkdir_p(dir_path, 0755);
@@ -346,7 +354,7 @@ static bool post_file(char *request, char *filename, char *dir_path, int sd)
 	char *file_content = extract_request_body(request);
 	if (file_content == NULL)
 	{
-		puts("Failed to extract request body\n");
+		fprintf(stderr, "Failed to extract request body\n");
 		fclose(file);
 		return false;
 	}
@@ -359,8 +367,8 @@ static bool post_file(char *request, char *filename, char *dir_path, int sd)
 	return true;
 }
 
-// /echo/<text> endpoint
-// Returns allocated response buffer, or NULL on error
+// Handle GET /echo/<text>: echo the path segment as text/plain body.
+// Returns true if the path matched and response was sent, false otherwise.
 static bool echo_endpoint(char *request, char *path, size_t path_len, int sd)
 {
 	if (!check_match_endpoint(path, ECHO_PATH_PREFIX, path_len, (size_t)ECHO_PREFIX_LEN))
@@ -368,7 +376,7 @@ static bool echo_endpoint(char *request, char *path, size_t path_len, int sd)
 		return false;
 	}
 
-	// Extract text after "/echo/"
+	// Path segment after "/echo/" is the text to echo
 	char *echo_text = path + ECHO_PREFIX_LEN + 1;
 	size_t echo_text_len = path_len - ECHO_PREFIX_LEN - 1;
 
@@ -388,9 +396,8 @@ static bool echo_endpoint(char *request, char *path, size_t path_len, int sd)
 	return generate_response_with_body(request, body, sd);
 }
 
-// /user-agent endpoint
-// User-Agent: <user-agent> header
-// Returns allocated response buffer, or NULL on error
+// Handle GET /user-agent: return the request's User-Agent header value as text/plain.
+// Returns true if the path matched and response was sent, false otherwise.
 static bool user_agent_endpoint(char *request, char *path, size_t path_len, int sd)
 {
 	if (!check_match_endpoint(path, USER_AGENT_PATH_PREFIX, path_len, (size_t)USER_AGENT_PREFIX_LEN))
@@ -412,8 +419,8 @@ static bool user_agent_endpoint(char *request, char *path, size_t path_len, int 
 	return generate_response_with_body(request, body, sd);
 }
 
-// /files/<extended-path> endpoint
-// Returns allocated response buffer, or NULL on error
+// Handle GET/POST /files/<filename>: read or write file under the server directory.
+// Returns true if the path matched and response was sent, false otherwise.
 static bool files_endpoint(char *request, char *path, size_t path_len, char *method, program_args args, int sd)
 {
 	if (!args.dir_path)
@@ -425,8 +432,12 @@ static bool files_endpoint(char *request, char *path, size_t path_len, char *met
 		return false;
 	}
 
-	// Extract filename after "/files/"
+	// Path segment after "/files/" is the filename (path traversal rejected below)
 	char *filename = path + FILES_PREFIX_LEN + 1;
+	if (strstr(filename, "..") != NULL)
+	{
+		return false;
+	}
 	char *dir_path = args.dir_path;
 
 	if (strncmp(method, "GET", 3) == 0)
@@ -460,8 +471,7 @@ static bool handle_endpoint(char *request, char *path, char *method, program_arg
 	return false;
 }
 
-// Handle routing based on request path
-// Returns allocated response buffer (caller must free), or NULL on error
+// Parse request (path, method), route to root, echo, user-agent, or files; send response or 404.
 static void handle_request(char *request, size_t request_len, program_args args, int sd)
 {
 	char path_buffer[BUFFER_SIZE];
@@ -480,35 +490,35 @@ static void handle_request(char *request, size_t request_len, program_args args,
 	// Handle root path
 	if (strcmp(path_buffer, "/") == 0)
 	{
-		char *reponse = (char *)malloc(BUFFER_SIZE);
-		snprintf(reponse, BUFFER_SIZE,
+		char *response = (char *)malloc(BUFFER_SIZE);
+		snprintf(response, BUFFER_SIZE,
 						 "HTTP/1.1 200 OK\r\n"
 						 "%s"
 						 "\r\n",
 						 client_wants_close ? "Connection: close\r\n" : "");
 
-		send(sd, reponse, strlen(reponse), 0);
-		free(reponse);
+		send(sd, response, strlen(response), 0);
+		free(response);
 		return;
 	}
 
-	// Handle endpoint
+	// Try echo, user-agent, or files endpoints
 	bool successful_response = handle_endpoint(request, path_buffer, method_buffer, args, sd);
 	if (successful_response)
 	{
 		return;
 	}
 
-	// Default to 404
-	char *reponse = (char *)malloc(BUFFER_SIZE);
-	snprintf(reponse, BUFFER_SIZE,
+	// No matching route: send 404 Not Found
+	char *response = (char *)malloc(BUFFER_SIZE);
+	snprintf(response, BUFFER_SIZE,
 					 "HTTP/1.1 404 Not Found\r\n"
 					 "%s"
 					 "\r\n",
 					 client_wants_close ? "Connection: close\r\n" : "");
 
-	send(sd, reponse, strlen(reponse), 0);
-	free(reponse);
+	send(sd, response, strlen(response), 0);
+	free(response);
 	return;
 }
 
@@ -555,8 +565,8 @@ static int create_server_socket(void)
 	return server_fd;
 }
 
-// Process concurrent connections from multiple clients
-// Returns 0 on success, -1 on error
+// Main loop: accept clients, multiplex I/O with select(), handle requests and timeouts.
+// Does not return under normal operation (infinite loop).
 static int process_clients(int server_fd, program_args args)
 {
 	printf("Waiting for client connections...\n");
@@ -574,7 +584,7 @@ static int process_clients(int server_fd, program_args args)
 		FD_SET(server_fd, &readfds);
 		max_sd = server_fd;
 
-		// add client sockets to set
+		// Add active client sockets to the select set
 		for (i = 0; i < MAX_CLIENTS; i++)
 		{
 			sd = client_connections[i].fd;
@@ -588,15 +598,20 @@ static int process_clients(int server_fd, program_args args)
 			}
 		}
 
-		// wait for an activity on one of the sockets
+		// Wait for activity on the server socket or any client socket
 		activity = select(max_sd + 1, &readfds, NULL, NULL, NULL);
 
-		if (activity < 0 && errno != EINTR)
+		if (activity < 0)
 		{
+			if (errno == EINTR)
+			{
+				continue;
+			}
 			fprintf(stderr, "Select error: %s\n", strerror(errno));
+			continue;
 		}
 
-		// queue new incoming client connections
+		// Accept new incoming connections
 		if (FD_ISSET(server_fd, &readfds))
 		{
 			if ((sd = accept(server_fd, (struct sockaddr *)&client_addr, &client_addr_len)) < 0)
@@ -607,61 +622,77 @@ static int process_clients(int server_fd, program_args args)
 
 			printf("Client connected\n");
 
+			bool slot_found = false;
 			for (i = 0; i < MAX_CLIENTS; i++)
 			{
 				if (client_connections[i].fd == 0)
 				{
-					// add new client socket to array of sockets
 					client_connections[i] = (client_connection){.fd = sd, .last_active = time(NULL)};
+					slot_found = true;
 					break;
 				}
 			}
+			if (!slot_found)
+			{
+				fprintf(stderr, "Max clients reached, closing connection\n");
+				close(sd);
+			}
 		}
 
-		// check and process activity on queued client sockets
-		for (int i = 0; i < MAX_CLIENTS; i++)
+		// Close clients that have exceeded CLIENT_TIMEOUT with no activity
+		time_t now = time(NULL);
+		for (i = 0; i < MAX_CLIENTS; i++)
+		{
+			sd = client_connections[i].fd;
+			if (sd > 0 && difftime(now, client_connections[i].last_active) > CLIENT_TIMEOUT)
+			{
+				fprintf(stderr, "Client connection timed out (fd=%d)\n", sd);
+				close(sd);
+				client_connections[i] = (client_connection){0};
+			}
+		}
+
+		// Process readable client sockets: read request and send response
+		for (i = 0; i < MAX_CLIENTS; i++)
 		{
 			client_connection c_conn = client_connections[i];
 			sd = c_conn.fd;
+			if (sd <= 0 || !FD_ISSET(sd, &readfds))
+			{
+				continue;
+			}
+
 			char *request = (char *)malloc(BUFFER_SIZE);
 			if (request == NULL)
 			{
-				puts("Failed to allocate memory for request buffer\n");
+				fprintf(stderr, "Failed to allocate memory for request buffer\n");
+				close(sd);
+				client_connections[i] = (client_connection){0};
+				continue;
+			}
+
+			ssize_t bytes_received = read(sd, request, BUFFER_SIZE - 1);
+			if (bytes_received <= 0)
+			{
+				if (bytes_received < 0)
+				{
+					fprintf(stderr, "Read error: %s\n", strerror(errno));
+				}
 				close(sd);
 				client_connections[i] = (client_connection){0};
 				free(request);
 				continue;
 			}
 
-			if (sd > 0 && FD_ISSET(sd, &readfds))
+			request[bytes_received] = '\0';
+			printf("Received request:\n%s\n", request);
+			handle_request(request, (size_t)bytes_received, args, sd);
+			time(&client_connections[i].last_active);
+
+			if (has_header_field_value(request, "Connection", "close"))
 			{
-				ssize_t bytes_received = read(sd, request, BUFFER_SIZE - 1);
-
-				time_t now = time(NULL);
-				if (difftime(now, c_conn.last_active) > CLIENT_TIMEOUT)
-				{
-					puts("Client connection timed out\n");
-					close(sd);
-					client_connections[i] = (client_connection){0};
-					free(request);
-					continue;
-				}
-
-				if (bytes_received > 0)
-				{
-					request[bytes_received] = '\0';
-					printf("Received request:\n%s\n", request);
-					handle_request(request, (size_t)bytes_received, args, sd);
-					time(&client_connections[i].last_active);
-					if (has_header_field_value(request, "Connection", "close"))
-					{
-						puts("Closing client connection\n");
-						close(sd);
-						client_connections[i] = (client_connection){0};
-						free(request);
-						continue;
-					}
-				}
+				close(sd);
+				client_connections[i] = (client_connection){0};
 			}
 			free(request);
 		}
@@ -670,9 +701,10 @@ static int process_clients(int server_fd, program_args args)
 	return 0;
 }
 
+// Parse argv for --directory <path>; used as base for /files/ endpoint.
 static program_args handle_argument_flags(int argc, char *argv[])
 {
-	program_args args;
+	program_args args = {.dir_path = NULL};
 	for (int i = 1; i < argc; i++)
 	{
 		if (strcmp(argv[i], "--directory") == 0 && i + 1 < argc)
@@ -700,7 +732,7 @@ int main(int argc, char *argv[])
 
 	int result = process_clients(server_fd, args);
 
-	puts("Shutting down server...\n");
+	puts("Shutting down server...");
 	close(server_fd);
 
 	return (result == 0) ? 0 : 1;
