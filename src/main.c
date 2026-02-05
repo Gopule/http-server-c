@@ -178,6 +178,23 @@ static bool generate_encoding_reponse_header(char *request)
 	return true;
 }
 
+static bool has_header_field_value(char *request, char *field, char *value)
+{
+	char *header_field_value = extract_header_field(request, field);
+	if (header_field_value == NULL)
+	{
+		return false;
+	}
+	if (strstr(header_field_value, value) == NULL)
+	{
+		free(header_field_value);
+		return false;
+	}
+
+	free(header_field_value);
+	return true;
+}
+
 static void gzipCompress(z_stream *zs, response_body *r_body)
 {
 	deflateInit2(zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 | 16, 8, Z_DEFAULT_STRATEGY);
@@ -205,6 +222,7 @@ static bool generate_response_with_body(char *request, response_body r_body, int
 		return false;
 	}
 
+	bool client_wants_close = has_header_field_value(request, "Connection", "close");
 	bool is_gzip_encoding = generate_encoding_reponse_header(request);
 	z_stream zs = {0};
 
@@ -217,8 +235,9 @@ static bool generate_response_with_body(char *request, response_body r_body, int
 						 "Content-Type: %s\r\n"
 						 "Content-Encoding: gzip\r\n"
 						 "Content-Length: %lu\r\n"
+						 "%s"
 						 "\r\n",
-						 r_body.content_type, (uLongf)r_body.content_length);
+						 r_body.content_type, (uLongf)r_body.content_length, client_wants_close ? "Connection: close\r\n" : "");
 
 		send(sd, header, strlen(header), 0);
 		send(sd, (unsigned char *)r_body.content, (uLongf)r_body.content_length, 0);
@@ -229,8 +248,9 @@ static bool generate_response_with_body(char *request, response_body r_body, int
 						 "HTTP/1.1 200 OK\r\n"
 						 "Content-Type: %s\r\n"
 						 "Content-Length: %zu\r\n"
+						 "%s"
 						 "\r\n",
-						 r_body.content_type, r_body.content_length);
+						 r_body.content_type, r_body.content_length, client_wants_close ? "Connection: close\r\n" : "");
 		send(sd, header, strlen(header), 0);
 		send(sd, r_body.content, r_body.content_length, 0);
 	}
@@ -455,11 +475,20 @@ static void handle_request(char *request, size_t request_len, program_args args,
 		return;
 	}
 
+	bool client_wants_close = has_header_field_value(request, "Connection", "close");
+
 	// Handle root path
 	if (strcmp(path_buffer, "/") == 0)
 	{
-		char response[] = "HTTP/1.1 200 OK\r\n\r\n";
-		send(sd, response, strlen(response), 0);
+		char *reponse = (char *)malloc(BUFFER_SIZE);
+		snprintf(reponse, BUFFER_SIZE,
+						 "HTTP/1.1 200 OK\r\n"
+						 "%s"
+						 "\r\n",
+						 client_wants_close ? "Connection: close\r\n" : "");
+
+		send(sd, reponse, strlen(reponse), 0);
+		free(reponse);
 		return;
 	}
 
@@ -471,8 +500,15 @@ static void handle_request(char *request, size_t request_len, program_args args,
 	}
 
 	// Default to 404
-	char response[] = "HTTP/1.1 404 Not Found\r\n\r\n";
-	send(sd, response, strlen(response), 0);
+	char *reponse = (char *)malloc(BUFFER_SIZE);
+	snprintf(reponse, BUFFER_SIZE,
+					 "HTTP/1.1 404 Not Found\r\n"
+					 "%s"
+					 "\r\n",
+					 client_wants_close ? "Connection: close\r\n" : "");
+
+	send(sd, reponse, strlen(reponse), 0);
+	free(reponse);
 	return;
 }
 
@@ -614,8 +650,17 @@ static int process_clients(int server_fd, program_args args)
 				if (bytes_received > 0)
 				{
 					request[bytes_received] = '\0';
+					printf("Received request:\n%s\n", request);
 					handle_request(request, (size_t)bytes_received, args, sd);
 					time(&client_connections[i].last_active);
+					if (has_header_field_value(request, "Connection", "close"))
+					{
+						puts("Closing client connection\n");
+						close(sd);
+						client_connections[i] = (client_connection){0};
+						free(request);
+						continue;
+					}
 				}
 			}
 			free(request);
